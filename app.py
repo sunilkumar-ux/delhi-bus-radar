@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import html
 import math
 import os
 import threading
@@ -44,8 +45,28 @@ except Exception as _route_exc:          # pragma: no cover - defensive
 # 1. CONFIGURATION & NEON THEME PALETTE
 # =============================================================================
 
-FEED_URL = "https://otd.delhi.gov.in/api/realtime/VehiclePositions.pb"
+# --- FEED ENDPOINT ----------------------------------------------------------
+# December 2026: the Delhi Open Transit Data portal was retired and replaced by
+# the Delhi Transport Stack. The old host now answers HTTP 410 Gone - a
+# permanent redirect-to-nowhere, which is why the app began reporting
+# "Unexpected HTTP status 410. Showing last available data."
+#
+# Two things changed and BOTH matter:
+#   1. the host and path moved to dts-backend.transportstack.in, and
+#   2. the key moved out of the query string into an "x-api-key" REQUEST HEADER.
+# Sending the key the old way against the new host returns 401, so a URL swap
+# alone would not have fixed anything.
+FEED_URL = (
+    "https://dts-backend.transportstack.in/api/dataset/otd/get-file"
+    "?agency=delhi-buses&category=realtime_gtfs&filename=VehiclePositions.pb"
+)
+LEGACY_FEED_HOST = "otd.delhi.gov.in"
 HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (DelhiTransitRadar)"}
+
+# Transport Stack service APIs (separate keys, same x-api-key header).
+ETA_BUS_URL = "https://dts-backend.transportstack.in/api/serviceset/eta-calculator/bus/etas"
+ETA_STOP_URL = "https://dts-backend.transportstack.in/api/serviceset/eta-calculator/stop/etas"
+JP_STOPS_URL = "https://dts-backend.transportstack.in/api/serviceset/journey-planner/get_stops"
 
 # High-contrast neon color mapping per route:
 # 718    -> Electric Neon Green (#00FF66)
@@ -126,6 +147,18 @@ TRAIL_MAX_GAP_M = 350.0  # Reset trail if jump exceeds 350m to avoid chords cutt
 MAX_SANE_KMH = 105.0
 MAX_DT_FOR_SPEED_S = 180
 SPEED_HOLD_S = 60
+
+# The Transport Stack ETA service answers in ~1.5 s and the GTFS-RT feed it is
+# derived from only republishes every ~24 s, so caching for 20 s costs nothing
+# in freshness and keeps the 3 s render loop from ever waiting on it.
+ETA_TTL_S = 20
+# A prediction anchored more than this far in the past is labelled as old.
+ETA_STALE_S = 180.0
+# Beyond this the anchor timestamp is treated as untrustworthy and no age
+# correction is applied, rather than silently deleting the whole stop list.
+ETA_MAX_LAG_S = 1800.0
+# Allow a little slack before declaring a stop already passed.
+ETA_PASSED_MIN = -0.75
 STALE_S = 180
 STALE_NO_TS_S = 900
 TRAIL_POINTS = 35
@@ -413,21 +446,36 @@ def get_http_session() -> requests.Session:
 def fetch_feed(api_key: str) -> dict:
     session = get_http_session()
     try:
-        resp = session.get(FEED_URL, params={"key": api_key}, headers=HTTP_HEADERS, timeout=(3.5, 7.5))
+        # The key travels as a header now, NOT as ?key=. Transport Stack ignores
+        # the query parameter entirely and answers 401 if the header is absent.
+        resp = session.get(
+            FEED_URL,
+            headers={**HTTP_HEADERS, "x-api-key": api_key},
+            timeout=(3.5, 7.5),
+        )
     except requests.exceptions.Timeout:
-        raise FeedError("Request timed out - OTD server unresponsive") from None
+        raise FeedError("Request timed out - Transport Stack unresponsive") from None
     except requests.exceptions.ConnectionError:
-        raise FeedError("Cannot reach otd.delhi.gov.in") from None
+        raise FeedError("Cannot reach dts-backend.transportstack.in") from None
     except requests.exceptions.RequestException as exc:
         raise FeedError(f"Network error ({type(exc).__name__})") from None
 
     code = resp.status_code
     if code in (401, 403):
-        raise FeedError(f"API key rejected (HTTP {code}) - verify OTD_API_KEY")
+        raise FeedError(f"API key rejected (HTTP {code}) - check OTD_API_KEY in Secrets")
+    if code == 404:
+        raise FeedError("Feed path not found (HTTP 404) - the dataset may have moved again")
+    if code == 410:
+        # Exactly what killed the app in December 2026. Name the cause instead of
+        # leaving a bare status code on screen.
+        raise FeedError(
+            "HTTP 410 Gone - this endpoint has been retired. The app is pointing at "
+            "an old feed host; update FEED_URL to the Delhi Transport Stack gateway."
+        )
     if code == 429:
-        raise FeedError("Rate-limited (HTTP 429) - refresh interval too short")
+        raise FeedError("Rate-limited (HTTP 429) - increase the refresh interval")
     if code >= 500:
-        raise FeedError(f"OTD server error (HTTP {code})")
+        raise FeedError(f"Transport Stack server error (HTTP {code})")
     if code != 200:
         raise FeedError(f"Unexpected HTTP status {code}")
 
@@ -1445,23 +1493,176 @@ div[data-testid="stButton"] > button {
     font-weight: 700;
     text-align: right;
 }
+/* ---- live ETA block (Transport Stack ETA Calculator) ---- */
+.eta-head {
+    margin-top: 9px;
+    padding-top: 7px;
+    border-top: 1px solid rgba(148, 163, 184, 0.22);
+    color: #cbd5e1;
+    font-size: 0.72rem;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+/* Stop names are long and user-supplied; clamp to one line so a verbose
+   name can never stretch the card past the map edge. */
+.eta-stop {
+    max-width: 62%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
 </style>
 """
 
 
+def _lookup_key(names: tuple[str, ...]) -> tuple[str | None, str]:
+    """First matching key from Streamlit secrets, then the environment."""
+    for n in names:
+        try:
+            v = st.secrets.get(n)
+            if v:
+                return str(v).strip(), "secrets"
+        except Exception:
+            pass
+    for n in names:
+        v = os.environ.get(n)
+        if v:
+            return v.strip(), "environment"
+    return None, "missing"
+
+
 def resolve_api_key() -> tuple[str | None, str]:
-    try:
-        key = st.secrets.get("OTD_API_KEY")
-        if key:
-            return str(key), "secrets"
-    except Exception:
-        pass
-    key = os.environ.get("OTD_API_KEY")
+    # OTD_API_KEY is kept as the primary name so an existing deployment keeps
+    # working after only the key VALUE is swapped for the Transport Stack one.
+    key, src = _lookup_key(("OTD_API_KEY", "TRANSPORT_STACK_KEY", "GTFS_RT_KEY"))
     if key:
-        return key, "environment"
-    typed = st.sidebar.text_input("🔑 OTD API Key", type="password",
-                                  help="Delhi Open Transit Data API key. Safe for this session.")
+        return key, src
+    typed = st.sidebar.text_input(
+        "🔑 GTFS-RT API Key", type="password",
+        help="Delhi Transport Stack key for the Delhi Buses GTFS-RT feed. "
+             "Sent as the x-api-key header. Safe for this session.")
     return (typed.strip() or None), "sidebar"
+
+
+def resolve_eta_key() -> str | None:
+    """
+    Key for the ETA Calculator service.
+
+    This is a DIFFERENT key from the GTFS-RT one - Transport Stack issues one
+    key per approved service. Entirely optional: with no key the app behaves
+    exactly as before, it simply cannot show arrival times.
+    """
+    key, _ = _lookup_key(("ETA_API_KEY", "ETA_CALCULATOR_KEY"))
+    return key
+
+
+@st.cache_data(ttl=ETA_TTL_S, show_spinner=False)
+def fetch_bus_eta(vehicle_id: str, api_key: str) -> dict | None:
+    """
+    Upcoming stops and arrival times for one bus, from the Transport Stack
+    ETA Calculator service.
+
+    Returns {"stops": [...], "lag_s": float, "stale": bool} or None. It NEVER
+    raises: the live map must keep working whether or not this optional extra
+    is reachable.
+
+    THE AGE CORRECTION IS NOT OPTIONAL. Measured against the live service:
+    the ETA pipeline is roughly 3-4 MINUTES behind the GTFS-RT feed. While the
+    realtime feed was serving fixes 36 s old, the ETA replies for the same
+    buses carried a vehicle_timestamp 215-220 s old - and every "eta" value is
+    counted from THAT moment, not from now. Rendering the raw numbers would
+    announce "Dwarka Sec 8 Metro - 1 min" for a stop the bus went past three
+    minutes ago. So each ETA has the reply's own age subtracted, and stops that
+    resolve to the past are dropped rather than shown as imminent.
+
+    Other behaviour confirmed by live testing:
+      * ~1.5 s to answer - far too slow for the 3 s render loop, hence the
+        cache and the fact it is only ever called for the ONE tapped bus;
+      * a vehicle the service does not index returns HTTP 502 wrapping an
+        upstream 400, not an empty 200;
+      * the key is service-scoped: the GTFS-RT key returns 401 here.
+    """
+    if not vehicle_id or not api_key:
+        return None
+    try:
+        resp = get_http_session().get(
+            ETA_BUS_URL,
+            params={"vehicle_id": vehicle_id},
+            headers={**HTTP_HEADERS, "x-api-key": api_key},
+            timeout=(3.5, 6.0),
+        )
+        if resp.status_code != 200:
+            return None
+        rows = (resp.json() or {}).get("data") or []
+    except Exception:
+        return None
+    if not rows:
+        return None
+
+    now = time.time()
+    # Age of the position the service based these predictions on.
+    stamps = [int(r["vehicle_timestamp"]) for r in rows
+              if str(r.get("vehicle_timestamp") or "").strip().isdigit()]
+    anchor = max(stamps) if stamps else 0
+    lag_s = max(0.0, now - anchor) if anchor else 0.0
+    # Guard against a clock that is wildly out rather than deleting every stop.
+    lag_min = (lag_s / 60.0) if lag_s < ETA_MAX_LAG_S else 0.0
+
+    out: list[dict] = []
+    for r in rows:
+        try:
+            name = str(r.get("upcoming_stop_name") or "").strip()
+            raw = r.get("eta")
+            if not name or raw is None:
+                continue
+            corrected = float(raw) - lag_min
+            if corrected < ETA_PASSED_MIN:        # the bus is already past it
+                continue
+            out.append({
+                "stop": " ".join(name.split()),   # collapse the feed's ragged whitespace
+                "eta_min": corrected,
+                "n_between": int(r.get("stops_in_btw") or 0),
+            })
+        except (TypeError, ValueError):
+            continue
+    if not out:
+        return None
+    out.sort(key=lambda d: (d["n_between"], d["eta_min"]))
+    return {"stops": out, "lag_s": lag_s, "stale": lag_s > ETA_STALE_S}
+
+
+def eta_rows_html(payload: dict | None, neon: str, limit: int = 4) -> str:
+    """Render the next few stops as rows for the tap card."""
+    if not payload or not payload.get("stops"):
+        return ""
+    rows = []
+    for i, e in enumerate(payload["stops"][:limit]):
+        mins = e["eta_min"]
+        if mins < 0.75:
+            when = "arriving"
+        elif mins < 1.5:
+            when = "1 min"
+        else:
+            when = f"{int(round(mins))} min"
+        style = f"color:{neon};font-weight:700;" if i == 0 else ""
+        label = html.escape(e["stop"])
+        if len(label) > 44:
+            label = label[:43].rstrip() + "\u2026"
+        rows.append(
+            f'<div class="tap-row"><span class="tap-k eta-stop">{"\u25b8 " if i == 0 else ""}{label}</span>'
+            f'<span class="tap-v" style="{style}">{when}</span></div>'
+        )
+    # Be honest about how old the prediction is - it is a slower pipeline than
+    # the map dot the user is looking at.
+    lag = payload.get("lag_s") or 0.0
+    note = ""
+    if payload.get("stale"):
+        note = f' <span class="tap-est">· {int(lag // 60)}m old</span>'
+    elif lag >= 60:
+        note = f' <span class="tap-est">· {int(lag)}s old</span>'
+    return (f'<div class="eta-head">\U0001f68f Next stops · live ETA{note}</div>'
+            + "".join(rows))
 
 
 def rerun_fragment() -> None:
@@ -1629,6 +1830,7 @@ def main() -> None:
 
     sb.divider()
     api_key, _ = resolve_api_key()
+    eta_key = resolve_eta_key()
     if not api_key:
         st.error("🔑 OTD API Key required. Enter your Delhi Open Transit Data API key in the sidebar or `.streamlit/secrets.toml`.")
         st.stop()
@@ -2308,6 +2510,15 @@ def main() -> None:
 
             is_tracked = (target_id == tapped["vehicle_id"])
             route_shown = (st.session_state.get(ROUTE_KEY) == tapped["vehicle_id"])
+
+            # Live arrival times for THIS bus only. Cached for ETA_TTL_S, so an
+            # open card costs at most one request per 20 s no matter how often
+            # the map rerenders. Any failure returns None and the card simply
+            # renders without the block, exactly as it did before.
+            eta_html = ""
+            if eta_key:
+                eta_html = eta_rows_html(
+                    fetch_bus_eta(tapped["vehicle_id"], eta_key), tapped["neon"])
             dir_row = ""
             if tapped.get("dir_source") == "road":
                 dir_row = ('<div class="tap-row"><span class="tap-k">Direction confirmed by</span>'
@@ -2332,6 +2543,7 @@ def main() -> None:
                     f'<div class="tap-row"><span class="tap-k">Last GPS fix</span><span class="tap-v">{tapped["last_fix_ist"]} IST · {tapped["age_text"]}</span></div>'
                     f'{dir_row}'
                     f'{dist_line}'
+                    f'{eta_html}'
                     f'</div></div>',
                     unsafe_allow_html=True,
                 )

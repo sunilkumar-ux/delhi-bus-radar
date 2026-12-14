@@ -16,6 +16,7 @@ import datetime as dt
 import html
 import math
 import os
+import re
 import threading
 import time
 from collections import deque
@@ -40,6 +41,16 @@ except Exception as _route_exc:          # pragma: no cover - defensive
     BR = None
     ROUTES_OK = False
     ROUTE_LOAD_ERROR = f"{type(_route_exc).__name__}: {_route_exc}"
+
+# Official stop list, generated offline by routes/gen_stops.py. Optional in
+# exactly the same way the route geometry is: if the module is missing the app
+# falls back to manual latitude/longitude entry and loses nothing it had before.
+try:
+    import bus_stops as BS
+    STOPS_OK = bool(getattr(BS, "STOPS", None))
+except Exception:                        # pragma: no cover - defensive
+    BS = None
+    STOPS_OK = False
 
 # =============================================================================
 # 1. CONFIGURATION & NEON THEME PALETTE
@@ -1493,6 +1504,47 @@ div[data-testid="stButton"] > button {
     font-weight: 700;
     text-align: right;
 }
+/* ---- arrivals board for the chosen stop ---- */
+.arr-board {
+    background: rgba(18, 26, 43, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.20);
+    border-radius: 10px;
+    padding: 6px 10px;
+}
+.arr-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 5px 0;
+    border-bottom: 1px dashed rgba(148, 163, 184, 0.14);
+}
+.arr-row:last-child { border-bottom: none; }
+.arr-route {
+    flex: 0 0 auto;
+    min-width: 62px;
+    text-align: center;
+    font-weight: 800;
+    font-size: 0.76rem;
+    border: 1px solid;
+    border-radius: 5px;
+    padding: 1px 6px;
+}
+.arr-plate {
+    flex: 1 1 auto;
+    color: #cbd5e1;
+    font-size: 0.78rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.arr-eta {
+    flex: 0 0 auto;
+    font-size: 0.80rem;
+    font-weight: 800;
+    text-align: right;
+}
 /* ---- live ETA block (Transport Stack ETA Calculator) ---- */
 .eta-head {
     margin-top: 9px;
@@ -1514,6 +1566,74 @@ div[data-testid="stButton"] > button {
 }
 </style>
 """
+
+
+MANUAL_STOP_LABEL = "— enter coordinates manually —"
+
+
+def _build_stop_labels() -> tuple[list[str], dict[str, dict]]:
+    """
+    Human-readable picker labels for the official stops.
+
+    Delhi reuses the same stop name for both carriageways and sometimes for
+    several poles at one junction, so the stop_id is appended to keep every
+    label unique - a duplicate label would make the selectbox ambiguous and
+    silently snap the user to the wrong pole.
+    """
+    if not STOPS_OK:
+        return [], {}
+    labels, by_label, seen = [], {}, {}
+    for st_ in BS.STOPS:
+        base = st_["name"].strip() or f"Stop {st_['id']}"
+        if len(base) > 54:
+            base = base[:53].rstrip() + "\u2026"
+        seen[base] = seen.get(base, 0) + 1
+        label = f"{base}  ·  #{st_['id']}"
+        labels.append(label)
+        by_label[label] = st_
+    return labels, by_label
+
+
+STOP_LABELS, STOP_BY_LABEL = _build_stop_labels()
+
+
+TRACKED_SHORTS = frozenset(i["short"] for i in MY_ROUTES.values())
+
+
+def is_tracked_route(route_desc: str) -> bool:
+    """
+    Does an ETA-service route label name one of the six services this app tracks?
+
+    Not a plain startswith. The feed and the ETA service disagree on prefixes:
+    the app's own short codes are "718", "9919" and "068", while the ETA service
+    labels the DIMTS cluster services "D-9919" and "D-068" (the same convention
+    the Journey Planner uses - it returned "D-5403"). A naive
+    "D-9919".startswith("9919") is False, so the two cluster routes would never
+    have been highlighted.
+
+    The operator prefix is stripped first, then a digit-boundary check stops
+    "7188" from matching "718".
+    """
+    core = re.sub(r"^[A-Z]+[-_ ]", "", str(route_desc or "").strip().upper())
+    for short in TRACKED_SHORTS:
+        sh = short.upper()
+        if core == sh:
+            return True
+        if core.startswith(sh) and not core[len(sh):len(sh) + 1].isdigit():
+            return True
+    return False
+
+
+def stop_route_text(stop: dict) -> str:
+    """Which of the tracked services call at this stop, nearest carriageway first."""
+    names = []
+    for rid in stop.get("routes", {}):
+        info = MY_ROUTES.get(rid)
+        if info:
+            tag = f'{info["short"]} {info["dir"]}'
+            if tag not in names:
+                names.append(tag)
+    return " · ".join(names) if names else "nearby route"
 
 
 def _lookup_key(names: tuple[str, ...]) -> tuple[str | None, str]:
@@ -1630,6 +1750,66 @@ def fetch_bus_eta(vehicle_id: str, api_key: str) -> dict | None:
         return None
     out.sort(key=lambda d: (d["n_between"], d["eta_min"]))
     return {"stops": out, "lag_s": lag_s, "stale": lag_s > ETA_STALE_S}
+
+
+@st.cache_data(ttl=ETA_TTL_S, show_spinner=False)
+def fetch_stop_arrivals(stop_id: int, api_key: str) -> dict | None:
+    """
+    Buses approaching one stop, from the ETA Calculator.
+
+    Shape differs from the per-vehicle endpoint: {"buses": [{route_desc,
+    route_long_name, etas: [{eta, vehicle_id, timestamp, agency, ac}]}],
+    "stop": {...}}. Returns {"rows": [...], "stop_name": str} or None.
+
+    The same age correction as fetch_bus_eta applies and for the same reason -
+    each eta is counted from its own `timestamp`, not from now, and that
+    pipeline runs minutes behind the live feed. I measured eta=-1 min coming
+    back from this endpoint on a real stop, which is only explicable as a
+    prediction anchored in the past. Arrivals that resolve to the past are
+    dropped instead of being shown as imminent.
+    """
+    if not stop_id or not api_key:
+        return None
+    try:
+        resp = get_http_session().get(
+            ETA_STOP_URL,
+            params={"stop_id": int(stop_id)},
+            headers={**HTTP_HEADERS, "x-api-key": api_key},
+            timeout=(3.5, 6.0),
+        )
+        if resp.status_code != 200:
+            return None
+        body = resp.json() or {}
+    except Exception:
+        return None
+
+    now = time.time()
+    rows: list[dict] = []
+    for bus in (body.get("buses") or []):
+        desc = str(bus.get("route_desc") or bus.get("route_long_name") or "").strip()
+        for e in (bus.get("etas") or []):
+            try:
+                raw = e.get("eta")
+                if raw is None:
+                    continue
+                ts = int(e.get("timestamp") or 0)
+                lag = (now - ts) / 60.0 if 0 < (now - ts) < ETA_MAX_LAG_S else 0.0
+                mins = float(raw) - lag
+                if mins < ETA_PASSED_MIN:
+                    continue
+                rows.append({
+                    "route": desc or "?",
+                    "vehicle_id": str(e.get("vehicle_id") or "").strip(),
+                    "eta_min": mins,
+                    "agency": str(e.get("agency") or "").strip(),
+                })
+            except (TypeError, ValueError):
+                continue
+    if not rows:
+        return None
+    rows.sort(key=lambda r: r["eta_min"])
+    name = str(((body.get("stop") or {}).get("name") or "")).strip()
+    return {"rows": rows, "stop_name": " ".join(name.split())}
 
 
 def eta_rows_html(payload: dict | None, neon: str, limit: int = 4) -> str:
@@ -1822,11 +2002,49 @@ def main() -> None:
              "not an ETA. Road distance would need a routing engine or the full "
              "Delhi GTFS shapes file (~124 MB), neither of which fits here.",
     )
-    if use_my_stop:
+    # ---- Official stop picker -------------------------------------------
+    # Typing raw latitude and longitude is not something a passenger can do.
+    # bus_stops.py carries the 179 official Delhi stops that actually sit on
+    # the six surveyed carriageways, so the stop can be chosen by NAME - and a
+    # real stop_id is what unlocks live arrivals from the ETA Calculator.
+    #
+    # The options are PLAIN STATIC STRINGS and there is deliberately no
+    # format_func. In Phase 2 a selectbox whose format_func embedded live speed
+    # leaked its rendered label back into session_state (SelectboxSerde ends
+    # `return ui_value`), which permanently broke the target match. Stop names
+    # never change between reruns, so this picker cannot reproduce that.
+    sel_stop = None
+    if STOPS_OK and use_my_stop:
+        chosen = sb.selectbox(
+            "Pick your stop",
+            options=[MANUAL_STOP_LABEL] + STOP_LABELS,
+            index=0,
+            key="stop_pick",
+            help="Official Delhi stops on your six routes. Choosing one fills in "
+                 "the coordinates and switches on live arrivals.",
+        )
+        sel_stop = STOP_BY_LABEL.get(chosen)
+    elif use_my_stop and not STOPS_OK:
+        sb.caption("Stop list unavailable - enter coordinates manually.")
+
+    if use_my_stop and sel_stop is None:
         sb.caption("📏 Straight-line distance, not road distance. "
                    "Real road distance is typically 1.3–1.6× this.")
-    my_lat = sb.number_input("Latitude", value=28.6190, format="%.5f", disabled=not use_my_stop)
-    my_lon = sb.number_input("Longitude", value=77.0321, format="%.5f", disabled=not use_my_stop)
+
+    if sel_stop is not None:
+        # Show the real position but keep the widgets read-only, so the number
+        # inputs can never drift out of step with the chosen stop.
+        sb.number_input("Latitude", value=float(sel_stop["lat"]), format="%.5f",
+                        disabled=True, key="lat_locked")
+        sb.number_input("Longitude", value=float(sel_stop["lon"]), format="%.5f",
+                        disabled=True, key="lon_locked")
+        my_lat, my_lon = float(sel_stop["lat"]), float(sel_stop["lon"])
+        sb.caption(f"🚏 Stop ID {sel_stop['id']} · on {stop_route_text(sel_stop)}")
+    else:
+        my_lat = sb.number_input("Latitude", value=28.6190, format="%.5f",
+                                 disabled=not use_my_stop)
+        my_lon = sb.number_input("Longitude", value=77.0321, format="%.5f",
+                                 disabled=not use_my_stop)
 
     sb.divider()
     api_key, _ = resolve_api_key()
@@ -2582,6 +2800,41 @@ def main() -> None:
         elif tapped_id:
             # Bus was tapped but has since dropped off the feed entirely.
             st.caption(f"ℹ️ Bus {tapped_id} is no longer reporting.")
+
+        # 7b. Live arrivals board for the chosen stop.
+        #
+        # Only rendered when the user has actually picked an official stop AND
+        # an ETA key is configured, so it costs nothing - no widget, no request,
+        # no vertical space - for anyone not using it.
+        if sel_stop is not None and eta_key:
+            board = fetch_stop_arrivals(sel_stop["id"], eta_key)
+            title = html.escape(board["stop_name"] if board and board.get("stop_name")
+                                else sel_stop["name"])
+            st.markdown(f"### 🚏 Arrivals at {title}")
+            if not board:
+                st.caption("No arrivals predicted for this stop right now. "
+                           "The ETA service does not index every stop or every bus.")
+            else:
+                cells = []
+                for r in board["rows"][:8]:
+                    rt = html.escape(r["route"])[:14]
+                    # Highlight the services this app actually tracks.
+                    colour = "#00FF66" if is_tracked_route(r["route"]) else "#94a3b8"
+                    mins = r["eta_min"]
+                    when = ("arriving" if mins < 0.75
+                            else "1 min" if mins < 1.5 else f"{int(round(mins))} min")
+                    plate = html.escape(r["vehicle_id"])[:12]
+                    cells.append(
+                        f'<div class="arr-row">'
+                        f'<span class="arr-route" style="color:{colour};border-color:{colour}55;">{rt}</span>'
+                        f'<span class="arr-plate">{plate}</span>'
+                        f'<span class="arr-eta" style="color:{colour};">{when}</span>'
+                        f"</div>")
+                st.markdown(f'<div class="arr-board">{"".join(cells)}</div>',
+                            unsafe_allow_html=True)
+                st.caption("Green = a service this radar tracks. Predictions come from "
+                           "the Transport Stack ETA Calculator, which runs a few minutes "
+                           "behind the live map.")
 
         # 8. High-Density Active Fleet List (Compact, 1-tap track)
         #
